@@ -28,6 +28,37 @@ export interface DatasetResult {
 // que chamadas concorrentes com o mesmo filtro compartilhem a mesma requisição
 // em vez de multiplicar a carga contra o rate limit da Kommo.
 const CACHE_TTL_MS = 60_000;
+
+// Uma falha transitória (Kommo configurada, mas a chamada falhou — rede,
+// instabilidade pontual) não deve ficar "presa" no cache pelo mesmo tempo
+// que um resultado bom: senão um blip de alguns segundos vira até
+// CACHE_TTL_MS inteiro de tela de erro pra qualquer um que carregar a
+// página nesse meio-tempo, mesmo que uma nova tentativa desse certo.
+const FAILURE_CACHE_TTL_MS = 5_000;
+
+/**
+ * Encurta o `expiresAt` de uma entrada já cacheada assim que a promise dela
+ * resolver, se o resultado for uma falha transitória — não altera a
+ * resposta já em voo, só quanto tempo ela fica valendo pra quem pedir
+ * depois. Confere que a entrada ainda é a mesma promise (ninguém já
+ * substituiu por uma busca mais nova) antes de mexer.
+ */
+function shortenCacheOnFailure<K, V extends { isDemo: boolean; error: string | null }>(
+  store: Map<K, { promise: Promise<V>; expiresAt: number }>,
+  key: K,
+  promise: Promise<V>
+): void {
+  promise
+    .then((result) => {
+      if (!result.isDemo || !result.error) return;
+      const current = store.get(key);
+      if (current && current.promise === promise) {
+        store.set(key, { promise, expiresAt: Date.now() + FAILURE_CACHE_TTL_MS });
+      }
+    })
+    .catch(() => {});
+}
+
 const cache = new Map<string, { promise: Promise<DatasetResult>; expiresAt: number }>();
 
 function dateKey(date: Date | undefined): string {
@@ -63,6 +94,7 @@ export function loadKommoDataset(opts: DatasetOpts = {}): Promise<DatasetResult>
 
   const promise = fetchDataset(opts);
   cache.set(key, { promise, expiresAt: Date.now() + CACHE_TTL_MS });
+  shortenCacheOnFailure(cache, key, promise);
   return promise;
 }
 
@@ -144,20 +176,23 @@ export interface LossReasonsResult {
   error: string | null;
 }
 
-// Motivos de perda mudam raramente — cache único (sem variação por filtro).
-let lossReasonsCache: { promise: Promise<LossReasonsResult>; expiresAt: number } | null = null;
+// Motivos de perda mudam raramente — cache único (sem variação por filtro),
+// como um Map de uma entrada só, pra reusar shortenCacheOnFailure.
+const lossReasonsCache = new Map<"singleton", { promise: Promise<LossReasonsResult>; expiresAt: number }>();
 
 export function loadLossReasons(): Promise<LossReasonsResult> {
   if (!isKommoConfigured()) {
     return Promise.resolve({ lossReasons: getMockLossReasons(), isDemo: true, error: null });
   }
 
-  if (lossReasonsCache && lossReasonsCache.expiresAt > Date.now()) {
-    return lossReasonsCache.promise;
+  const cached = lossReasonsCache.get("singleton");
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.promise;
   }
 
   const promise = fetchLossReasons();
-  lossReasonsCache = { promise, expiresAt: Date.now() + CACHE_TTL_MS };
+  lossReasonsCache.set("singleton", { promise, expiresAt: Date.now() + CACHE_TTL_MS });
+  shortenCacheOnFailure(lossReasonsCache, "singleton", promise);
   return promise;
 }
 
@@ -171,19 +206,21 @@ export interface NotesResult {
 // único, sem variação por filtro: `/leads/notes` não filtra por data de
 // verdade (confirmado contra a conta real), então sempre busca tudo e
 // quem usa filtra localmente por janela de tempo.
-let notesCache: { promise: Promise<NotesResult>; expiresAt: number } | null = null;
+const notesCache = new Map<"singleton", { promise: Promise<NotesResult>; expiresAt: number }>();
 
 export function loadAllNotes(): Promise<NotesResult> {
   if (!isKommoConfigured()) {
     return Promise.resolve({ notes: getMockNotes(), isDemo: true, error: null });
   }
 
-  if (notesCache && notesCache.expiresAt > Date.now()) {
-    return notesCache.promise;
+  const cached = notesCache.get("singleton");
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.promise;
   }
 
   const promise = fetchAllNotes();
-  notesCache = { promise, expiresAt: Date.now() + CACHE_TTL_MS };
+  notesCache.set("singleton", { promise, expiresAt: Date.now() + CACHE_TTL_MS });
+  shortenCacheOnFailure(notesCache, "singleton", promise);
   return promise;
 }
 
@@ -219,10 +256,10 @@ export interface FunnelEventsResult {
   error: string | null;
 }
 
-// Cache separado (mesmo padrão de `loadProductLinkEvents`). `to` é opcional
-// porque a página Leads e funil só usa um `from` (sempre busca até agora —
-// ver `RANGE_PRESETS`); a Visão geral já passa `to` pra limitar à mesma
-// janela do resto da página (ver buildOverviewSummary/countLeadsReachingStatusInWindow).
+// Cache separado por janela de datas. `to` é opcional porque a página Leads
+// e funil só usa um `from` (sempre busca até agora — ver `RANGE_PRESETS`); a
+// Visão geral já passa `to` pra limitar à mesma janela do resto da página
+// (ver buildOverviewSummary/countLeadsReachingStatusInWindow).
 const funnelEventsCache = new Map<string, { promise: Promise<FunnelEventsResult>; expiresAt: number }>();
 
 export function loadFunnelEvents(from: Date | undefined, to?: Date): Promise<FunnelEventsResult> {
@@ -238,6 +275,7 @@ export function loadFunnelEvents(from: Date | undefined, to?: Date): Promise<Fun
 
   const promise = fetchFunnelEvents(from, to);
   funnelEventsCache.set(key, { promise, expiresAt: Date.now() + CACHE_TTL_MS });
+  shortenCacheOnFailure(funnelEventsCache, key, promise);
   return promise;
 }
 
